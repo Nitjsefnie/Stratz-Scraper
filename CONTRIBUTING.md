@@ -58,13 +58,39 @@ not need one.
 
 ## Tests
 
-There is no automated suite yet, which means **a PR that adds one is
-genuinely welcome** — start with `stratz_scraper/database.py`, where the
-queue and depth logic lives and where a regression is most expensive.
+Use Python 3.11+ and install `requirements.txt` in a virtual environment.
+Run the portable Flask tests and browser worker tests from the repository
+root. The worker tests use Node.js 24's built-in test runner with a fake
+`fetch`. Neither suite needs a PostgreSQL server or a Stratz token.
 
-Until then, verification is manual and must be stated in the PR: seed a
-small graph, run one worker, and show the queue draining and the depths
-coming out right.
+```bash
+python -m unittest -v tests.test_web
+node --test tests/worker.test.cjs
+```
+
+Run the queue tests against a **disposable** local PostgreSQL server.
+For example, with Docker in a POSIX shell:
+
+```bash
+docker run --rm -d --name stratz-test -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_USER=stratz_test -e POSTGRES_PASSWORD=test-only \
+  -e POSTGRES_DB=stratz_test postgres:17-bookworm
+# Wait for the server to accept connections.
+docker exec stratz-test pg_isready -h 127.0.0.1 -U stratz_test -d stratz_test
+STRATZ_TEST_PORT=55432 python -m unittest -v tests.test_postgres
+docker stop stratz-test
+```
+
+The integration suite requires an explicit port and uses only the loopback
+test service above. It ignores the application DSN and creates and drops a
+unique database per test, so the test role needs `CREATEDB`. A missing port
+or unavailable service fails the run.
+
+On pushes and pull requests, CI runs the portable Python suite on Linux,
+macOS and Windows, plus separate Linux jobs for the worker and PostgreSQL.
+CodeQL covers Python, JavaScript and GitHub Actions. The weekly dependency
+audit runs pip-audit on `requirements.txt` and zizmor on the workflow actions.
+It can also be dispatched manually.
 
 ## House style
 
