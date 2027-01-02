@@ -4,6 +4,11 @@
 !LICENSES/
 !LICENSES/MIT.txt
 !CONTRIBUTING.md
+!/.github/
+!/.github/workflows/
+!/.github/workflows/*.yml
+!/tests/
+!/tests/*.test.cjs
 !stratz_scraper/
 !stratz_scraper/**
 !**/*.py
