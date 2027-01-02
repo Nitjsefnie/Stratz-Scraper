@@ -97,6 +97,49 @@ class QueueTests(WebCase):
             (3, 0, None, False, False, None),
         ])
 
+    def test_disconnect_releases_player_and_allows_next_submission(self):
+        http = self.client()
+        self.db.execute("INSERT INTO players (steamAccountId, depth) VALUES (10, 0), (11, 0)")
+        heroes = [{"heroId": 1, "matches": 7, "wins": 3}]
+        first = self.submit(http, heroes=heroes)
+        second = self.submit(http, steamAccountId=11, heroes=heroes)
+        self.assertEqual(self.players()[0], (10, 0, None, False, True, None))
+
+        # The old retry loop would otherwise keep the only worker alive forever.
+        with (
+            patch.object(database.time, "sleep", side_effect=AssertionError("unexpected retry")) as sleep,
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            with database.connect_pg(autocommit=False) as blocker:
+                blocker.execute("INSERT INTO hero_stats (steamAccountId, heroId, matches, wins) VALUES (10, 1, 1, 1)")
+                interrupted = pool.submit(first)
+                following = pool.submit(second)
+                poll = threading.Event()
+                for _ in range(200):
+                    # Only the upsert waiting on our row in this test's private database.
+                    killed = self.db.execute("""
+                        SELECT pg_terminate_backend(pid, 1000) FROM pg_stat_activity
+                        WHERE datname=current_database() AND usename=current_user
+                          AND wait_event_type='Lock' AND %s = ANY(pg_blocking_pids(pid))
+                          AND query LIKE %s
+                    """, (blocker.info.backend_pid, "%INSERT INTO hero_stats%")).fetchone()
+                    if killed:
+                        break
+                    poll.wait(0.01)
+                self.assertEqual(killed, (True,))
+                blocker.rollback()
+            interrupted.result(timeout=5)
+            following.result(timeout=5)
+        sleep.assert_not_called()
+        stats = "SELECT steamAccountId, heroId, matches, wins FROM hero_stats"
+        self.assertEqual(self.db.execute(stats).fetchall(), [(11, 1, 7, 3)])
+        self.assertEqual(self.players(), [
+            (10, 0, None, False, False, None),
+            (11, 0, None, False, True, None),
+        ])
+        self.assertEqual(assign_next_task()["steamAccountId"], 10)
+
     def test_reset_requeues_without_losing_history(self):
         http = self.client()
         self.db.execute("""

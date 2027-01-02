@@ -296,11 +296,13 @@ def retryable_executemany(
                 if close_cursor:
                     cursor.close()
             return result
-        except _RETRYABLE_ERRORS as e:
-            try:
-                connection.rollback()
-            except Error:
-                pass
+        except _RETRYABLE_ERRORS:
+            # Retrying reuses the same connection and needs a successful rollback.
+            if connection.closed:
+                raise
+            connection.rollback()
+            if connection.closed:
+                raise
             if on_rollback is not None:
                 on_rollback()
             if reacquire_advisory_lock is not None:
