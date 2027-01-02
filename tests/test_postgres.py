@@ -160,3 +160,65 @@ class QueueTests(WebCase):
         retry()
         self.assertEqual(self.players()[0], (10, 1, None, False, True, None))
         self.assertEqual(self.db.execute("SELECT heroId, matches FROM hero_stats").fetchall(), [(1, 5)])
+
+    def fail_first_update_of_player_20(self):
+        # Sequence advances survive rollback. In /submit the conflict occurs
+        # when claiming player 20, after the update of player 10.
+        self.db.execute("""
+            CREATE SEQUENCE claim_attempts;
+            CREATE FUNCTION fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('claim_attempts') = 1 THEN
+                    RAISE SQLSTATE '40001';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER conflict BEFORE UPDATE ON players
+                FOR EACH ROW WHEN (NEW.steamAccountId = 20) EXECUTE FUNCTION fail_once()
+        """)
+
+    def test_submit_retries_both_updates_before_enqueuing_once(self):
+        http = self.client()
+        self.db.execute("""
+            INSERT INTO players (steamAccountId, depth, assigned_to, assigned_at)
+            VALUES (10, 0, 'scrape', NOW()), (20, 1, NULL, NULL)
+        """)
+        self.fail_first_update_of_player_20()
+        at_enqueue = []
+        self.enqueue.side_effect = lambda job: at_enqueue.append(self.players())
+        response = http.post("/submit", json={
+            "type": "scrape_player", "steamAccountId": 10, "latestMatchId": 42, "task": True,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["task"]["steamAccountId"], 20)
+        self.assertEqual(self.db.execute("SELECT last_value FROM claim_attempts").fetchone(), (2,))
+        self.assertEqual(at_enqueue, [[
+            (10, 0, None, False, True, 42),
+            (20, 1, "scrape", True, False, None),
+        ]])
+
+    def test_task_and_reset_retry_conflicts(self):
+        http = self.client()
+        self.db.execute("INSERT INTO players (steamAccountId, depth) VALUES (20, 1)")
+        self.fail_first_update_of_player_20()
+        task = http.post("/task").get_json()["task"]
+        self.assertEqual(task["steamAccountId"], 20)
+        self.assertEqual(self.players(), [(20, 1, "scrape", True, False, None)])
+        self.db.execute("ALTER SEQUENCE claim_attempts RESTART WITH 1")
+        self.assertEqual(http.post("/task/reset", json=task).status_code, 200)
+        self.assertEqual(self.players(), [(20, 1, None, False, False, None)])
+
+    def test_single_statement_retries_but_existing_transaction_remains_with_caller(self):
+        self.db.execute("INSERT INTO players (steamAccountId, depth) VALUES (20, 1)")
+        self.fail_first_update_of_player_20()
+        update = "UPDATE players SET depth=depth+1 WHERE steamAccountId=20"
+        with database.connect_pg(autocommit=False) as conn:
+            database.retryable_execute(conn, update, retry_interval=0)
+            conn.commit()
+            self.db.execute("ALTER SEQUENCE claim_attempts RESTART WITH 1")
+            conn.execute("INSERT INTO players (steamAccountId, depth) VALUES (10, 0)")
+            with self.assertRaises(psycopg.errors.SerializationFailure):
+                database.retryable_execute(conn.cursor(), update, retry_interval=0)
+            self.assertEqual(conn.info.transaction_status, psycopg.pq.TransactionStatus.INERROR)
+            conn.rollback()
+        self.assertEqual(self.players(), [(20, 2, None, False, False, None)])
