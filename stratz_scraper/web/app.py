@@ -8,9 +8,8 @@ from flask import Flask, Response, abort, jsonify, render_template, request
 
 from ..database import (
     close_cached_connections,
-    db_connection,
-    retryable_execute,
     release_incomplete_assignments,
+    retryable_write,
 )
 from .assignment import (
     ASSIGNMENT_RETRY_INTERVAL,
@@ -150,11 +149,8 @@ def create_app() -> Flask:
             provided_depth = None
 
         # Foreground: mark player scraped, release the lease, fetch next task.
-        next_task = None
-        with db_connection(write=True) as conn:
-            cur = conn.cursor()
-            update_row = retryable_execute(
-                cur,
+        def finish_and_assign(conn):
+            update_row = conn.execute(
                 """
                 UPDATE players
                 SET scraped_at = NOW(),
@@ -165,14 +161,16 @@ def create_app() -> Flask:
                 RETURNING depth
                 """,
                 (latest_match_id, steam_account_id),
-                retry_interval=ASSIGNMENT_RETRY_INTERVAL,
             ).fetchone()
             if update_row is None:
-                return jsonify({"status": "error", "message": "Player not found"}), 404
-            assignment_depth = int(update_row["depth"])
-            if request_new_task:
-                next_task = assign_next_task(connection=conn)
+                return None
+            next_task = assign_next_task(connection=conn) if request_new_task else None
+            return int(update_row["depth"]), next_task
 
+        result = retryable_write(finish_and_assign, retry_interval=ASSIGNMENT_RETRY_INTERVAL)
+        if result is None:
+            return jsonify({"status": "error", "message": "Player not found"}), 404
+        assignment_depth, next_task = result
         next_depth = (provided_depth if provided_depth is not None else assignment_depth) + 1
 
         submit_scrape_submission(

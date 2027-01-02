@@ -10,6 +10,7 @@ from ..database import (
     db_connection,
     release_incomplete_assignments,
     retryable_execute,
+    retryable_write,
     row_value,
 )
 
@@ -107,13 +108,12 @@ def assign_next_task(
     connection is opened for the duration of the scheduler work.
     """
 
-    if connection is None:
-        with db_connection(write=True) as managed_conn:
-            return _assign_next_task_on_connection(
-                managed_conn,
-                run_cleanup=run_cleanup,
-            )
-    return _assign_next_task_on_connection(connection, run_cleanup=run_cleanup)
+    if connection is not None:
+        return _assign_next_task_on_connection(connection, run_cleanup=run_cleanup)
+    return retryable_write(
+        lambda conn: _assign_next_task_on_connection(conn, run_cleanup=run_cleanup),
+        retry_interval=ASSIGNMENT_RETRY_INTERVAL,
+    )
 
 
 def _assign_next_task_on_connection(connection, *, run_cleanup: bool) -> dict | None:
@@ -121,8 +121,7 @@ def _assign_next_task_on_connection(connection, *, run_cleanup: bool) -> dict | 
         maybe_run_assignment_cleanup(connection)
 
     with connection.cursor() as cur:
-        assigned = retryable_execute(
-            cur,
+        assigned = cur.execute(
             """
             WITH frontier AS (
                 SELECT steamAccountId, depth FROM players
@@ -155,7 +154,6 @@ def _assign_next_task_on_connection(connection, *, run_cleanup: bool) -> dict | 
             WHERE players.steamAccountId = chosen.steamAccountId
             RETURNING players.steamAccountId, players.depth, players.latest_match_id
             """,
-            retry_interval=ASSIGNMENT_RETRY_INTERVAL,
         ).fetchone()
 
         if assigned is None:

@@ -5,10 +5,11 @@ from contextlib import contextmanager
 import os
 import threading
 import time
-from typing import Callable, Iterable, Sequence
+from typing import Callable, Iterable, Sequence, TypeVar
 
 from dotenv import load_dotenv
 from psycopg import Connection, Cursor, Error, connect, errors
+from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
 from flask import has_app_context
@@ -35,12 +36,13 @@ _THREAD_LOCAL = threading.local()
 _SCHEMA_INITIALIZED = False
 _SCHEMA_ADVISORY_LOCK_ID = int.from_bytes(b"stratzSC", "big")
 
-_RETRYABLE_ERRORS: tuple[type[BaseException], ...] = (
+_T = TypeVar("_T")
+_TRANSACTION_CONFLICTS = (
     errors.DeadlockDetected,
     errors.SerializationFailure,
     errors.LockNotAvailable,
-    errors.OperationalError,
 )
+_RETRYABLE_ERRORS = (*_TRANSACTION_CONFLICTS, errors.OperationalError)
 
 
 def _create_connection(*, autocommit: bool) -> Connection:
@@ -202,6 +204,26 @@ def close_cached_connections() -> None:
     _THREAD_LOCAL.connections = {}
 
 
+def _retry_conflicts(operation: Callable[[], _T], retry_interval: float) -> _T:
+    # Allow two retries, then let a persistent conflict reach the caller.
+    for _ in range(2):
+        try:
+            return operation()
+        except _TRANSACTION_CONFLICTS:
+            time.sleep(retry_interval)
+    return operation()
+
+
+def retryable_write(operation: Callable[[Connection], _T], *, retry_interval: float = 0.5) -> _T:
+    """Replay a complete write transaction, including its commit, on conflict."""
+
+    def attempt() -> _T:
+        with db_connection(write=True) as conn:
+            return operation(conn)
+
+    return _retry_conflicts(attempt, retry_interval)
+
+
 def retryable_execute(
     target: Connection | Cursor,
     sql: str,
@@ -211,9 +233,20 @@ def retryable_execute(
 ):
     if parameters is None:
         parameters = ()
-    while True:
+    # A rollback would discard earlier statements. Only the transaction
+    # owner can replay them, so propagate conflicts in an existing transaction.
+    connection = getattr(target, "connection", None)
+    if (isinstance(connection, Connection)
+            and connection.info.transaction_status != TransactionStatus.IDLE):
+        return target.execute(sql, parameters)
+
+    def execute():
         try:
             return target.execute(sql, parameters)
+        except _TRANSACTION_CONFLICTS:
+            if isinstance(connection, Connection) and not connection.autocommit:
+                connection.rollback()
+            raise
         except errors.OperationalError as e:
             print(e)
             cache = getattr(_THREAD_LOCAL, "connections", None)
@@ -224,14 +257,9 @@ def retryable_execute(
                         conn_to_close.close()
                     except Error:
                         pass
-            time.sleep(retry_interval)
             raise
-        except _RETRYABLE_ERRORS as e:
-            print(e)
-            time.sleep(retry_interval)
-            continue
-        except Error:
-            raise
+
+    return _retry_conflicts(execute, retry_interval)
 
 
 def _reacquire_advisory_lock(
@@ -542,6 +570,7 @@ __all__ = [
     "refresh_leaderboard_views",
     "release_incomplete_assignments",
     "retryable_execute",
+    "retryable_write",
     "retryable_executemany",
     "INITIAL_PLAYER_ID",
     "DATABASE_URL",

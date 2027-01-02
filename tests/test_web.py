@@ -45,3 +45,37 @@ class RouteTests(WebCase):
             {"heroId": 3}, {},
         ]
         self.assertEqual(submissions._extract_hero_rows(10, heroes), [(10, 1, 8, 3), (10, 2, 4, 0)])
+
+
+class StatementTests(WebCase):
+    def setUp(self):
+        from unittest.mock import Mock
+
+        self.target = Mock()
+        self.sleep = self.enterContext(patch.object(database.time, "sleep"))
+
+    def test_retries_transaction_conflicts(self):
+        for error in (database.errors.DeadlockDetected, database.errors.SerializationFailure,
+                      database.errors.LockNotAvailable):
+            with self.subTest(error=error):
+                self.target.reset_mock()
+                self.sleep.reset_mock()
+                self.target.execute.side_effect = [error(), 42]
+                result = database.retryable_execute(self.target, "SELECT %s", (42,), retry_interval=0.05)
+                self.assertEqual(result, 42)
+                self.assertEqual(self.target.execute.call_args_list, [call("SELECT %s", (42,))] * 2)
+                self.sleep.assert_called_once_with(0.05)
+
+    def test_disconnection_is_not_retried(self):
+        self.target.execute.side_effect = [database.errors.OperationalError(), 42]
+        with self.assertRaises(database.errors.OperationalError):
+            database.retryable_execute(self.target, "SELECT 1")
+        self.target.execute.assert_called_once_with("SELECT 1", ())
+        self.sleep.assert_not_called()
+
+    def test_persistent_conflict_stops_after_three_attempts(self):
+        self.target.execute.side_effect = [database.errors.LockNotAvailable() for _ in range(3)]
+        with self.assertRaises(database.errors.LockNotAvailable):
+            database.retryable_execute(self.target, "SELECT 1")
+        self.assertEqual(self.target.execute.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
