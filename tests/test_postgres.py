@@ -11,7 +11,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from tests.support import WebCase, assign_next_task, database
+from tests.support import WebCase, assign_next_task, database, submissions
 
 
 class QueueTests(WebCase):
@@ -141,6 +141,43 @@ class QueueTests(WebCase):
         self.assertEqual(self.players(), expected)
         self.assertEqual(self.db.execute(stats).fetchall(), [(10, 1, 8, 4)])
         self.assertEqual(http.get("/progress").get_json(), {"players_total": 4, "scraped": 1})
+
+    def test_discovery_deadlock_retries_the_whole_submission(self):
+        self.db.execute("INSERT INTO players (steamAccountId, depth) VALUES (10, 0), (20, 9)")
+        # Sequence advances survive rollback, so only the first discovery insert fails.
+        self.db.execute("""
+            CREATE SEQUENCE discovery_attempts;
+            CREATE FUNCTION fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF nextval('discovery_attempts') = 1 THEN
+                    RAISE SQLSTATE '40P01';
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER discovery_deadlock BEFORE INSERT ON players
+                FOR EACH STATEMENT EXECUTE FUNCTION fail_once()
+        """)
+        with patch.object(submissions.time, "sleep", side_effect=[None]):
+            submissions.process_scrape_submission(
+                10, [{"heroId": 1, "matches": 7, "wins": 3}], [30, 20], 42, 1,
+            )
+        self.assertEqual(self.db.execute("SELECT last_value FROM discovery_attempts").fetchone(), (2,))
+        self.assertEqual(self.players(), [
+            (10, 0, None, False, True, 42),
+            (20, 1, None, False, False, None),
+            (30, 1, None, False, False, None),
+        ])
+        stats = "SELECT steamAccountId, heroId, matches, wins FROM hero_stats"
+        self.assertEqual(self.db.execute(stats).fetchall(), [(10, 1, 7, 3)])
+
+    def test_failed_completion_rolls_back_heroes_and_discoveries(self):
+        self.db.execute("INSERT INTO players (steamAccountId, depth, scraped_at) VALUES (10, 0, NOW())")
+        self.db.execute("ALTER TABLE players ADD CONSTRAINT reject_completion CHECK (latest_match_id <> 42)")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            submissions.process_scrape_submission(10, [{"heroId": 1, "matches": 7}], [20], 42, 1)
+        self.assertIn("reject_completion", errors.getvalue())
+        self.assertEqual(self.players(), [(10, 0, None, False, False, None)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM hero_stats").fetchone(), (0,))
 
     def test_failed_background_write_rolls_back_and_restores_retry_eligibility(self):
         http = self.client()
