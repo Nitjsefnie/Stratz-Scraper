@@ -1,6 +1,54 @@
-from unittest.mock import call, patch
+from unittest import TestCase
+from unittest.mock import Mock, call, patch
 
 from tests.support import WebCase, app, database, submissions
+
+
+class BatchWriteTests(TestCase):
+    def setUp(self):
+        self.cursor = Mock(spec=database.Cursor)
+        self.cursor.connection.closed = False
+        self.on_rollback = Mock()
+        self.sleep = self.enterContext(patch.object(database.time, "sleep"))
+
+    def write(self, error):
+        # Bound the retry even if the closed-connection regression returns.
+        self.cursor.executemany.side_effect = [error, None]
+        database.retryable_executemany(
+            self.cursor, "INSERT INTO t VALUES (%s)", [(1,)],
+            on_rollback=self.on_rollback, reacquire_advisory_lock=42,
+        )
+
+    def assert_write_stops(self, error, message):
+        with self.assertRaisesRegex(database.errors.OperationalError, message):
+            self.write(error)
+        self.assertEqual(self.cursor.executemany.call_count, 1)
+        self.on_rollback.assert_not_called()
+        self.cursor.execute.assert_not_called()
+        self.sleep.assert_not_called()
+
+    def test_disconnect_skips_retry_and_hooks(self):
+        self.cursor.connection.closed = True
+        self.assert_write_stops(database.errors.OperationalError("disconnected"), "disconnected")
+        self.cursor.connection.rollback.assert_not_called()
+
+    def test_failed_rollback_stops_retry(self):
+        self.cursor.connection.rollback.side_effect = database.errors.OperationalError("rollback failed")
+        self.assert_write_stops(database.errors.SerializationFailure(), "rollback failed")
+
+    def test_disconnect_during_rollback_skips_retry_and_hooks(self):
+        conn = self.cursor.connection
+        conn.rollback.side_effect = lambda: setattr(conn, "closed", True)
+        self.assert_write_stops(database.errors.SerializationFailure("conflict"), "conflict")
+        conn.rollback.assert_called_once_with()
+
+    def test_transient_failure_retries_after_rollback(self):
+        self.write(database.errors.SerializationFailure())
+        self.cursor.connection.rollback.assert_called_once_with()
+        self.on_rollback.assert_called_once_with()
+        self.cursor.execute.assert_called_once_with("SELECT pg_advisory_xact_lock(%s)", (42,))
+        self.sleep.assert_called_once_with(0.5)
+        self.assertEqual(self.cursor.executemany.call_count, 2)
 
 
 class RouteTests(WebCase):
