@@ -124,8 +124,7 @@ def process_scrape_submission(
     hero_rows = _extract_hero_rows(steam_account_id, heroes_payload)
     try:
         with db_connection(write=True) as conn, conn.cursor() as cur:
-            retry = False
-            while True:
+            for attempt in range(1, 4):
                 try:
                     # The batch can roll back and retry, so it must run first.
                     if hero_rows:
@@ -141,7 +140,7 @@ def process_scrape_submission(
                             hero_rows,
                         )
                     if discovered_ids:
-                        if retry:
+                        if attempt > 1:
                             cur.execute(
                                 "SELECT pg_advisory_xact_lock(%s)",
                                 (_DISCOVERY_SUBMISSION_LOCK_ID,),
@@ -159,12 +158,11 @@ def process_scrape_submission(
                     return
                 except _RETRYABLE_ERRORS:
                     # A discovery conflict rolls back the hero upsert too.
-                    if conn.closed:
+                    if attempt == 3 or conn.closed:
                         raise
                     conn.rollback()
                     if conn.closed:
                         raise
-                    retry = True
                     time.sleep(0.5)
     except Exception:
         import traceback
