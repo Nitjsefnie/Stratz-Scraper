@@ -66,50 +66,33 @@ def _extract_hero_rows(
 
 
 def _copy_discovered_rows(
-    conn,
+    cur,
     steam_account_ids: list[int],
     next_depth: int,
 ) -> None:
-    """Bulk-insert discovered children using COPY + a temp table upsert."""
-
-    while True:
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    CREATE TEMP TABLE discovered_tmp (
-                        steamAccountId BIGINT NOT NULL,
-                        depth INTEGER NOT NULL
-                    ) ON COMMIT DROP
-                    """
-                )
-                with cur.copy(
-                    "COPY discovered_tmp (steamAccountId, depth) FROM STDIN"
-                ) as copy:
-                    for sid in steam_account_ids:
-                        copy.write_row((sid, next_depth))
-                cur.execute(
-                    """
-                    INSERT INTO players (steamAccountId, depth)
-                    SELECT steamAccountId, depth FROM discovered_tmp
-                    ON CONFLICT (steamAccountId) DO UPDATE
-                    SET depth = excluded.depth
-                    WHERE excluded.depth < players.depth
-                    """
-                )
-            conn.commit()
-            return
-        except _RETRYABLE_ERRORS:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT pg_advisory_xact_lock(%s)",
-                    (_DISCOVERY_SUBMISSION_LOCK_ID,),
-                )
-            time.sleep(0.5)
+    """Bulk-insert discovered children in the caller's transaction."""
+    cur.execute(
+        """
+        CREATE TEMP TABLE discovered_tmp (
+            steamAccountId BIGINT NOT NULL,
+            depth INTEGER NOT NULL
+        ) ON COMMIT DROP
+        """
+    )
+    with cur.copy(
+        "COPY discovered_tmp (steamAccountId, depth) FROM STDIN"
+    ) as copy:
+        for sid in steam_account_ids:
+            copy.write_row((sid, next_depth))
+    cur.execute(
+        """
+        INSERT INTO players (steamAccountId, depth)
+        SELECT steamAccountId, depth FROM discovered_tmp
+        ON CONFLICT (steamAccountId) DO UPDATE
+        SET depth = excluded.depth
+        WHERE excluded.depth < players.depth
+        """
+    )
 
 
 def _unmark_scrape_task(steam_account_id: int) -> None:
@@ -140,32 +123,47 @@ def process_scrape_submission(
 ) -> None:
     hero_rows = _extract_hero_rows(steam_account_id, heroes_payload)
     try:
-        with db_connection(write=True) as conn:
-            cur = conn.cursor()
-            if hero_rows:
-                retryable_executemany(
-                    cur,
-                    """
-                    INSERT INTO hero_stats (steamAccountId, heroId, matches, wins)
-                    VALUES (%s,%s,%s,%s)
-                    ON CONFLICT(steamAccountId, heroId) DO UPDATE SET
-                        matches = excluded.matches,
-                        wins = excluded.wins
-                    """,
-                    hero_rows,
-                )
-            if discovered_ids:
-                _copy_discovered_rows(conn, discovered_ids, next_depth)
-            retryable_execute(
-                cur,
-                """
-                UPDATE players
-                SET scraped_at = NOW(),
-                    latest_match_id = COALESCE(%s, latest_match_id)
-                WHERE steamAccountId=%s
-                """,
-                (latest_match_id, steam_account_id),
-            )
+        with db_connection(write=True) as conn, conn.cursor() as cur:
+            for attempt in range(1, 4):
+                try:
+                    # The batch can roll back and retry, so it must run first.
+                    if hero_rows:
+                        retryable_executemany(
+                            cur,
+                            """
+                            INSERT INTO hero_stats (steamAccountId, heroId, matches, wins)
+                            VALUES (%s,%s,%s,%s)
+                            ON CONFLICT(steamAccountId, heroId) DO UPDATE SET
+                                matches = excluded.matches,
+                                wins = excluded.wins
+                            """,
+                            hero_rows,
+                        )
+                    if discovered_ids:
+                        if attempt > 1:
+                            cur.execute(
+                                "SELECT pg_advisory_xact_lock(%s)",
+                                (_DISCOVERY_SUBMISSION_LOCK_ID,),
+                            )
+                        _copy_discovered_rows(cur, discovered_ids, next_depth)
+                    cur.execute(
+                        """
+                        UPDATE players
+                        SET scraped_at = NOW(),
+                            latest_match_id = COALESCE(%s, latest_match_id)
+                        WHERE steamAccountId=%s
+                        """,
+                        (latest_match_id, steam_account_id),
+                    )
+                    return
+                except _RETRYABLE_ERRORS:
+                    # A discovery conflict rolls back the hero upsert too.
+                    if attempt == 3 or conn.closed:
+                        raise
+                    conn.rollback()
+                    if conn.closed:
+                        raise
+                    time.sleep(0.5)
     except Exception:
         import traceback
         print(

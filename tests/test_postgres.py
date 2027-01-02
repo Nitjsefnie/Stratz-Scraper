@@ -11,7 +11,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from tests.support import WebCase, assign_next_task, database
+from tests.support import WebCase, assign_next_task, database, submissions
 
 
 class QueueTests(WebCase):
@@ -141,6 +141,75 @@ class QueueTests(WebCase):
         self.assertEqual(self.players(), expected)
         self.assertEqual(self.db.execute(stats).fetchall(), [(10, 1, 8, 4)])
         self.assertEqual(http.get("/progress").get_json(), {"players_total": 4, "scraped": 1})
+
+    def test_discovery_deadlock_retries_the_whole_submission(self):
+        self.db.execute("INSERT INTO players (steamAccountId, depth) VALUES (10, 0), (20, 9), (30, 9)")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with database.connect_pg(autocommit=False) as rival:
+                rival.execute("UPDATE players SET depth=depth WHERE steamAccountId=20")
+                write = pool.submit(
+                    submissions.process_scrape_submission,
+                    10, [{"heroId": 1, "matches": 7, "wins": 3}], [30, 20], 42, 1,
+                )
+                # The writer locks 30 then waits for 20. Let its deadlock timer
+                # start first so it detects the cycle and aborts before the rival.
+                # The test connection's statement_timeout bounds this wait.
+                rival.execute("""
+                    DO $$
+                    BEGIN
+                        WHILE NOT EXISTS (
+                            SELECT 1 FROM pg_locks
+                            WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                              AND clock_timestamp() - waitstart >= current_setting('deadlock_timeout')::interval / 4
+                        ) LOOP
+                            PERFORM pg_sleep(0.01);
+                        END LOOP;
+                        UPDATE players SET depth=depth WHERE steamAccountId=30;
+                    END $$
+                """)
+            write.result(timeout=10)
+
+        # The writer's backend can take a moment to publish its statistics.
+        for _ in range(100):
+            deadlocks = self.db.execute(
+                "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()"
+            ).fetchone()[0]
+            if deadlocks:
+                break
+            threading.Event().wait(0.02)
+        self.assertEqual(deadlocks, 1)
+        self.assertEqual(self.players(), [
+            (10, 0, None, False, True, 42),
+            (20, 1, None, False, False, None),
+            (30, 1, None, False, False, None),
+        ])
+        stats = "SELECT steamAccountId, heroId, matches, wins FROM hero_stats"
+        self.assertEqual(self.db.execute(stats).fetchall(), [(10, 1, 7, 3)])
+
+    def test_persistent_discovery_conflicts_release_the_player(self):
+        self.db.execute("INSERT INTO players (steamAccountId, depth, scraped_at) VALUES (10, 0, NOW())")
+        # A finite side effect also stops a regressed retry loop.
+        conflicts = [psycopg.errors.LockNotAvailable() for _ in range(3)]
+        with (
+            patch.object(submissions, "_copy_discovered_rows", side_effect=conflicts) as discover,
+            patch.object(submissions.time, "sleep") as sleep,
+            redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors,
+        ):
+            submissions.process_scrape_submission(10, [{"heroId": 1, "matches": 7}], [20], 42, 1)
+        self.assertIn("LockNotAvailable", errors.getvalue())
+        self.assertEqual(discover.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM hero_stats").fetchone(), (0,))
+        self.assertEqual(self.players(), [(10, 0, None, False, False, None)])
+
+    def test_failed_completion_rolls_back_heroes_and_discoveries(self):
+        self.db.execute("INSERT INTO players (steamAccountId, depth, scraped_at) VALUES (10, 0, NOW())")
+        self.db.execute("ALTER TABLE players ADD CONSTRAINT reject_completion CHECK (latest_match_id <> 42)")
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            submissions.process_scrape_submission(10, [{"heroId": 1, "matches": 7}], [20], 42, 1)
+        self.assertIn("reject_completion", errors.getvalue())
+        self.assertEqual(self.players(), [(10, 0, None, False, False, None)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM hero_stats").fetchone(), (0,))
 
     def test_failed_background_write_rolls_back_and_restores_retry_eligibility(self):
         http = self.client()
